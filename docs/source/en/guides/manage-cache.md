@@ -570,8 +570,8 @@ Verify a specific cached revision:
 Scanning your cache is interesting but what you really want to do next is usually to
 delete some portions to free up some space on your drive. This is possible using the
 `hf cache rm` and `hf cache prune` CLI commands. One can also programmatically use the
-[`~HFCacheInfo.delete_revisions`] helper from the [`HFCacheInfo`] object returned when
-scanning the cache.
+[`~HFCacheInfo.delete_revisions`] and [`~HFCacheInfo.delete_files`] helpers from the
+[`HFCacheInfo`] object returned when scanning the cache.
 
 **Delete strategy**
 
@@ -588,6 +588,15 @@ The strategy to delete revisions is the following:
 - blobs files that are targeted only by revisions to be deleted are deleted as well.
 - if a revision is linked to 1 or more `refs`, references are deleted.
 - if all revisions from a repo are deleted, the entire cached repository is deleted.
+
+Individual files can be deleted as well, which is handy when a single repo hosts several
+variants of the same model (e.g. GGUF quantizations) and you only want to reclaim the
+space taken by one of them. The strategy is then:
+
+- the symlinks matching the files inside the `snapshot` folders are deleted, as well as the
+  folders they leave empty.
+- blob files that are no longer targeted by any remaining cached file are deleted as well.
+- the revision and its `refs` are kept, so the remaining files stay usable.
 
 > [!TIP]
 > Revision hashes are unique across all repositories. `hf cache rm` therefore accepts either
@@ -637,6 +646,21 @@ About to delete 1 repo(s) and 1 revision(s) totalling 1.1G.
 Dry run: no files were deleted.
 ```
 
+To delete only part of a repo, pass a `hf://` URI with a path inside the repo. The path can
+be a single file, a folder or a glob pattern (quote it so your shell doesn't expand it):
+
+```text
+➜ hf cache rm 'hf://models/unsloth/gemma-3-27b-it-GGUF/UD-IQ2_M'
+About to delete 2 file(s) from 1 repo(s) totalling 9.8G.
+  - model/unsloth/gemma-3-27b-it-GGUF:
+      a1b2c3d.../UD-IQ2_M/model-00001-of-00002.gguf 5.0G
+      a1b2c3d.../UD-IQ2_M/model-00002-of-00002.gguf 4.8G
+Proceed with deletion? [y/N]: y
+Deleted 2 file(s); freed 9.8G.
+```
+
+File targets cannot be mixed with repo or revision targets in the same call.
+
 When working outside the default cache location, pair the command with
 `--cache-dir PATH`.
 
@@ -682,4 +706,16 @@ Will free 8.6G
 
 >>> delete_strategy.execute()
 Cache deletion done. Saved 8.6G.
+```
+
+Use [`~HFCacheInfo.delete_files`] to delete individual files instead of entire revisions:
+
+```py
+>>> from huggingface_hub import scan_cache_dir
+
+>>> cache_info = scan_cache_dir()
+>>> repo = next(repo for repo in cache_info.repos if repo.repo_id == "unsloth/gemma-3-27b-it-GGUF")
+>>> files = [file for rev in repo.revisions for file in rev.files if "UD-IQ2_M" in str(file.file_path)]
+>>> cache_info.delete_files(*files).execute()
+Cache deletion done. Saved 9.8G.
 ```

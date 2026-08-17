@@ -274,6 +274,8 @@ class DeleteCacheStrategy:
             Set of entire repo paths to be deleted.
         snapshots (`frozenset[Path]`):
             Set of snapshots to be deleted (directory of symlinks).
+        files (`frozenset[Path]`):
+            Set of individual files to be deleted from their snapshot directory (symlinks).
     """
 
     expected_freed_size: int
@@ -281,6 +283,7 @@ class DeleteCacheStrategy:
     refs: frozenset[Path]
     repos: frozenset[Path]
     snapshots: frozenset[Path]
+    files: frozenset[Path] = frozenset()
 
     @property
     def expected_freed_size_str(self) -> str:
@@ -314,6 +317,11 @@ class DeleteCacheStrategy:
         # Delete snapshot directories
         for path in self.snapshots:
             _try_delete_path(path, path_type="snapshot")
+
+        # Delete individual files from snapshot directories
+        for path in self.files:
+            _try_delete_path(path, path_type="file")
+            _delete_empty_parents(path.parent)
 
         # Delete refs files
         for path in self.refs:
@@ -497,6 +505,67 @@ class HFCacheInfo:
             repos=frozenset(delete_strategy_repos),
             snapshots=frozenset(delete_strategy_snapshots),
             expected_freed_size=delete_strategy_expected_freed_size,
+        )
+
+    def delete_files(self, *files: CachedFileInfo) -> DeleteCacheStrategy:
+        """Prepare the strategy to delete individual files cached locally.
+
+        Only the snapshot entries are deleted, plus the blobs they point to when no remaining
+        cached file references them. Revisions and refs are left untouched, which makes it
+        possible to delete part of a revision (e.g. a single quantization variant of a GGUF
+        repo) without having to re-download the rest of it.
+
+        Args:
+            files ([`~utils.CachedFileInfo`]):
+                The cached files to delete, as returned by [`scan_cache_dir`].
+
+        Example:
+        ```py
+        >>> from huggingface_hub import scan_cache_dir
+        >>> cache_info = scan_cache_dir()
+        >>> repo = next(repo for repo in cache_info.repos if repo.repo_id == "unsloth/gemma-3-27b-it-GGUF")
+        >>> files = [file for rev in repo.revisions for file in rev.files if "UD-IQ2_M" in str(file.file_path)]
+        >>> cache_info.delete_files(*files).execute()
+        Cache deletion done. Saved 9.8G.
+        ```
+
+        > [!WARNING]
+        > `delete_files` returns a [`~utils.DeleteCacheStrategy`] object that needs to be
+        > executed. The [`~utils.DeleteCacheStrategy`] is not meant to be modified but allows
+        > having a dry run before actually executing the deletion.
+        """
+        files_to_delete = set(files)
+
+        file_paths: set[Path] = set()
+        blob_candidates: dict[Path, int] = {}  # blob path -> size on disk
+        remaining_blobs: set[Path] = set()  # blobs still referenced by files we keep
+        expected_freed_size = 0
+
+        for repo in self.repos:
+            for revision in repo.revisions:
+                for file in revision.files:
+                    if file not in files_to_delete:
+                        remaining_blobs.add(file.blob_path)
+                        continue
+                    file_paths.add(file.file_path)
+                    # Some files are not symlinks to the blobs dir: files copied instead of symlinked
+                    # (Windows, filesystems without symlink support). Deleting the snapshot entry
+                    # already frees the data -> count it but don't delete it a second time.
+                    if revision.snapshot_path in file.blob_path.parents:
+                        expected_freed_size += file.size_on_disk
+                    else:
+                        blob_candidates[file.blob_path] = file.size_on_disk
+
+        blobs = {blob_path for blob_path in blob_candidates if blob_path not in remaining_blobs}
+        expected_freed_size += sum(blob_candidates[blob_path] for blob_path in blobs)
+
+        return DeleteCacheStrategy(
+            blobs=frozenset(blobs),
+            refs=frozenset(),
+            repos=frozenset(),
+            snapshots=frozenset(),
+            files=frozenset(file_paths),
+            expected_freed_size=expected_freed_size,
         )
 
     def export_as_table(self, *, verbosity: int = 0) -> str:
@@ -874,6 +943,20 @@ def _format_size(num: int) -> str:
             return f"{num_f:3.1f}{unit}"
         num_f /= 1000.0
     return f"{num_f:.1f}Y"
+
+
+def _delete_empty_parents(path: Path) -> None:
+    """Remove the directories left empty after deleting files from a snapshot.
+
+    Walks up until the snapshot root ('<repo>/snapshots/<commit_hash>'), which is kept even when
+    empty so that the revision remains listed in the cache.
+    """
+    while path.parent.name != "snapshots":
+        try:
+            path.rmdir()  # raises if the directory is not empty (or already gone)
+        except OSError:
+            return
+        path = path.parent
 
 
 def _try_delete_path(path: Path, path_type: str) -> None:

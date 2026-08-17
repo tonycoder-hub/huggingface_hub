@@ -1588,7 +1588,7 @@ Deleted 2 repo(s) and 2 revision(s); freed 5.31G.
 
 ### hf cache rm
 
-`hf cache rm` removes cached repositories or individual revisions. Pass one or more repo IDs (`model/bert-base-uncased`), repo-level `hf://` URIs, or revision hashes:
+`hf cache rm` removes cached repositories, individual revisions or individual files. Pass one or more repo IDs (`model/bert-base-uncased`), `hf://` URIs, or revision hashes:
 
 ```bash
 >>> hf cache rm model/LiquidAI/LFM2-VL-1.6B
@@ -1609,6 +1609,20 @@ About to delete 1 repo(s) totalling 1.1G.
 Dry run: no files were deleted.
 ```
 
+Add a path to the `hf://` URI to delete only part of a repo. This is typically useful for GGUF repos, where a single repo holds several quantization variants and you only want to reclaim the space taken by one of them:
+
+```bash
+>>> hf cache rm 'hf://models/unsloth/gemma-3-27b-it-GGUF/UD-IQ2_M'
+About to delete 2 file(s) from 1 repo(s) totalling 9.8G.
+  - model/unsloth/gemma-3-27b-it-GGUF:
+      a1b2c3d.../UD-IQ2_M/model-00001-of-00002.gguf 5.0G
+      a1b2c3d.../UD-IQ2_M/model-00002-of-00002.gguf 4.8G
+Proceed with deletion? [y/N]: y
+Deleted 2 file(s); freed 9.8G.
+```
+
+The path can be a single file, a folder (everything below it is deleted) or a glob pattern such as `'*IQ4_NL*'`. Quote it so your shell doesn't expand it. Matching files are deleted from every cached revision of the repo, and the blobs they point to are only removed once nothing else references them. The revision itself is kept, so the remaining files stay usable and re-downloading a deleted variant only fetches what is missing.
+
 Mix repositories and specific revisions in the same call. Use `--dry-run` to preview the impact, or `--yes` to skip the confirmation prompt—handy in automated scripts:
 
 ```bash
@@ -1618,6 +1632,8 @@ About to delete 1 repo(s) and 1 revision(s) totalling 1.1G.
       8f3ad1c [main] 1.1G
 Dry run: no files were deleted.
 ```
+
+File targets cannot be mixed with repo or revision targets in the same call—run one command per kind of target.
 
 When working outside the default cache location, pair the command with `--cache-dir PATH`.
 

@@ -13,6 +13,7 @@
 # limitations under the License.
 """Contains the 'hf cache' command group with cache management subcommands."""
 
+import fnmatch
 import re
 import time
 from collections import defaultdict
@@ -27,6 +28,7 @@ from huggingface_hub.errors import CLIError
 
 from ..utils import (
     ANSI,
+    CachedFileInfo,
     CachedRepoInfo,
     CachedRevisionInfo,
     CacheNotFound,
@@ -51,6 +53,7 @@ cache_cli = typer_factory(help="Manage local cache directory.")
 class _DeletionResolution:
     revisions: frozenset[str]
     selected: dict[CachedRepoInfo, frozenset[CachedRevisionInfo]]
+    files: dict[CachedRepoInfo, frozenset[CachedFileInfo]]
     missing: tuple[str, ...]
 
 
@@ -134,6 +137,16 @@ def print_cache_selected_revisions(selected_by_repo: Mapping[CachedRepoInfo, fro
             out.text(f"      {revision.commit_hash} [{refs}] {revision.size_on_disk_str}")
 
 
+def print_cache_selected_files(selected_by_repo: Mapping[CachedRepoInfo, frozenset[CachedFileInfo]]) -> None:
+    """Pretty-print selected cache files during confirmation prompts."""
+    for repo in sorted(selected_by_repo.keys(), key=lambda repo: (repo.repo_type, repo.repo_id.lower())):
+        out.text(f"  - {repo.cache_id}:")
+        for file in sorted(selected_by_repo[repo], key=lambda file: str(file.file_path)):
+            # Displayed as '<commit_hash>/<path_in_repo>' since files are matched across revisions.
+            path = file.file_path.relative_to(repo.repo_path / "snapshots").as_posix()
+            out.text(f"      {path} {file.size_on_disk_str}")
+
+
 def build_cache_index(
     hf_cache_info: HFCacheInfo,
 ) -> tuple[
@@ -151,17 +164,36 @@ def build_cache_index(
     return repo_lookup, revision_lookup
 
 
-def _repo_cache_id_from_target(target: str) -> str:
-    """Return the cache id matching a repo target passed to `hf cache rm`."""
+def _split_deletion_target(target: str) -> tuple[str, str]:
+    """Split a `hf cache rm` target into its cache id and the (optional) path inside the repo."""
     if not target.startswith("hf://"):
-        return target
+        return target, ""
 
     uri = parse_hf_uri(target)
     if not uri.is_repo:
         raise CLIError("Only repository hf:// URIs are supported by `hf cache rm`.")
-    if uri.revision is not None or uri.path_in_repo:
-        raise CLIError("Only repo-level hf:// URIs are supported by `hf cache rm` for now.")
-    return f"{uri.type}/{uri.id}"
+    if uri.revision is not None:
+        raise CLIError("Revisions are not supported in hf:// URIs passed to `hf cache rm` for now.")
+    return f"{uri.type}/{uri.id}", uri.path_in_repo
+
+
+def _match_path_in_repo(pattern: str, path_in_repo: str) -> bool:
+    """Check whether a file cached in a repo is selected by a `hf cache rm` path target.
+
+    A target matches either the file itself, everything under it when it is a directory, or any
+    file matching it as a glob pattern (e.g. '*IQ4_NL*' to select all shards of a variant).
+    """
+    return fnmatch.fnmatchcase(path_in_repo, pattern) or fnmatch.fnmatchcase(path_in_repo, pattern.rstrip("/") + "/*")
+
+
+def _select_files(repo: CachedRepoInfo, pattern: str) -> frozenset[CachedFileInfo]:
+    """Return the cached files of a repo matching a path target, across all its revisions."""
+    return frozenset(
+        file
+        for revision in repo.revisions
+        for file in revision.files
+        if _match_path_in_repo(pattern, file.file_path.relative_to(revision.snapshot_path).as_posix())
+    )
 
 
 def collect_cache_entries(
@@ -334,6 +366,7 @@ def _resolve_deletion_targets(hf_cache_info: HFCacheInfo, targets: list[str]) ->
     repo_lookup, revision_lookup = build_cache_index(hf_cache_info)
 
     selected: dict[CachedRepoInfo, set[CachedRevisionInfo]] = defaultdict(set)
+    files: dict[CachedRepoInfo, set[CachedFileInfo]] = defaultdict(set)
     revisions: set[str] = set()
     missing: list[str] = []
 
@@ -353,20 +386,65 @@ def _resolve_deletion_targets(hf_cache_info: HFCacheInfo, targets: list[str]) ->
             revisions.add(revision.commit_hash)
             continue
 
-        matched_repo = repo_lookup.get(_repo_cache_id_from_target(target).lower())
+        cache_id, path_in_repo = _split_deletion_target(target)
+        matched_repo = repo_lookup.get(cache_id.lower())
         if matched_repo is None:
             missing.append(raw_target)
+            continue
+
+        if path_in_repo:
+            matched_files = _select_files(matched_repo, path_in_repo)
+            if not matched_files:
+                missing.append(raw_target)
+                continue
+            files[matched_repo].update(matched_files)
             continue
 
         for revision in matched_repo.revisions:
             selected[matched_repo].add(revision)
             revisions.add(revision.commit_hash)
 
-    frozen_selected = {repo: frozenset(revs) for repo, revs in selected.items()}
     return _DeletionResolution(
         revisions=frozenset(revisions),
-        selected=frozen_selected,
+        selected={repo: frozenset(revs) for repo, revs in selected.items()},
+        files={repo: frozenset(repo_files) for repo, repo_files in files.items()},
         missing=tuple(missing),
+    )
+
+
+def _rm_files(
+    hf_cache_info: HFCacheInfo,
+    selected: dict[CachedRepoInfo, frozenset[CachedFileInfo]],
+    *,
+    yes: bool,
+    dry_run: bool,
+) -> None:
+    """Delete individual cached files, i.e. the `hf cache rm hf://<repo_id>/<path>` flow."""
+    strategy = hf_cache_info.delete_files(*{file for files in selected.values() for file in files})
+    file_count = sum(len(files) for files in selected.values())
+
+    out.text(
+        f"About to delete {file_count} file(s) from {len(selected)} repo(s)"
+        f" totalling {strategy.expected_freed_size_str}."
+    )
+    print_cache_selected_files(selected)
+
+    if dry_run:
+        out.result(
+            "Dry run: no files were deleted.",
+            dry_run=True,
+            files=file_count,
+            size=strategy.expected_freed_size_str,
+        )
+        return
+
+    out.confirm("Proceed with deletion?", yes=yes)
+
+    strategy.execute()
+    out.result(
+        f"Deleted {file_count} file(s); freed {strategy.expected_freed_size_str}.",
+        files_deleted=file_count,
+        freed=strategy.expected_freed_size_str,
     )
 
 
@@ -537,6 +615,7 @@ def ls(
         "hf cache rm model/gpt2",
         "hf cache rm hf://models/openai-community/gpt2",
         "hf cache rm <revision_hash>",
+        "hf cache rm 'hf://models/unsloth/gemma-3-27b-it-GGUF/UD-IQ4_NL'",
         "hf cache rm model/gpt2 --dry-run",
         "hf cache rm model/gpt2 --yes",
     ],
@@ -545,7 +624,11 @@ def rm(
     targets: Annotated[
         list[str],
         Argument(
-            help="One or more repo IDs (e.g. model/bert-base-uncased), repo-level hf:// URIs, or revision hashes to delete.",
+            help=(
+                "One or more repo IDs (e.g. model/bert-base-uncased), repo-level hf:// URIs, revision hashes,"
+                " or hf:// URIs pointing to a file, folder or glob pattern inside a repo"
+                " (e.g. hf://models/unsloth/gemma-3-27b-it-GGUF/UD-IQ4_NL)."
+            ),
         ),
     ],
     cache_dir: Annotated[
@@ -569,7 +652,7 @@ def rm(
         ),
     ] = False,
 ) -> None:
-    """Remove cached repositories or revisions."""
+    """Remove cached repositories, revisions or files."""
     try:
         hf_cache_info = scan_cache_dir(cache_dir)
     except CacheNotFound as exc:
@@ -580,6 +663,16 @@ def rm(
     if resolution.missing:
         details = "\n".join(f"  - {entry}" for entry in resolution.missing)
         out.warning(f"Could not find in cache:\n{details}")
+
+    if resolution.files and resolution.revisions:
+        raise CLIError(
+            "Cannot mix file targets with repo or revision targets in a single `hf cache rm` call."
+            " Please run one command per kind of target."
+        )
+
+    if resolution.files:
+        _rm_files(hf_cache_info, resolution.files, yes=yes, dry_run=dry_run)
+        return
 
     if len(resolution.revisions) == 0:
         out.text("Nothing to delete.")

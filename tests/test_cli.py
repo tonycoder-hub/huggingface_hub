@@ -72,6 +72,33 @@ def _make_repo(repo_id: str, *, revisions: list[CachedRevisionInfo]) -> CachedRe
     )
 
 
+def _build_gguf_cache(cache_dir: Path) -> Path:
+    """Create a cache dir with a GGUF repo holding 2 quantization variants and a shared config file."""
+    repo_path = cache_dir / "models--unsloth--gemma-3-27b-it-GGUF"
+    commit_hash = "a" * 40
+    snapshot_path = repo_path / "snapshots" / commit_hash
+    blobs_path = repo_path / "blobs"
+    blobs_path.mkdir(parents=True)
+    (repo_path / "refs").mkdir()
+    (repo_path / "refs" / "main").write_text(commit_hash)
+
+    for index, path_in_repo in enumerate(
+        [
+            "UD-IQ2_M/model-00001-of-00002.gguf",
+            "UD-IQ2_M/model-00002-of-00002.gguf",
+            "UD-IQ4_NL/model.gguf",
+            "config.json",
+        ]
+    ):
+        blob_path = blobs_path / f"blob_{index}"
+        blob_path.write_bytes(b"x" * (index + 1))
+        file_path = snapshot_path / path_in_repo
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.symlink_to(blob_path)
+
+    return snapshot_path
+
+
 class TestCacheCommand:
     def test_ls_table_output(self, runner: CliRunner) -> None:
         repo = _make_repo("user/model", revisions=[_make_revision("a" * 40, refs={"main"})])
@@ -220,23 +247,16 @@ class TestCacheCommand:
         hf_cache_info.delete_revisions.assert_called_once_with(revision.commit_hash)
         strategy.execute.assert_called_once_with()
 
-    @pytest.mark.parametrize(
-        "target",
-        [
-            "hf://models/openai-community/gpt2@main",
-            "hf://models/openai-community/gpt2/config.json",
-        ],
-    )
-    def test_rm_hf_uri_rejects_revisions_and_paths(self, runner: CliRunner, target: str) -> None:
+    def test_rm_hf_uri_rejects_revisions(self, runner: CliRunner) -> None:
         with (
             patch("huggingface_hub.cli.cache.scan_cache_dir"),
             patch("huggingface_hub.cli.cache.build_cache_index", return_value=({}, {})),
         ):
-            result = runner.invoke(app, ["cache", "rm", target])
+            result = runner.invoke(app, ["cache", "rm", "hf://models/openai-community/gpt2@main"])
 
         assert result.exit_code == 1
         assert isinstance(result.exception, CLIError)
-        assert "Only repo-level hf:// URIs are supported" in str(result.exception)
+        assert "Revisions are not supported" in str(result.exception)
 
     def test_rm_hf_uri_rejects_buckets(self, runner: CliRunner) -> None:
         with (
@@ -248,6 +268,98 @@ class TestCacheCommand:
         assert result.exit_code == 1
         assert isinstance(result.exception, CLIError)
         assert "Only repository hf:// URIs are supported" in str(result.exception)
+
+    def test_rm_deletes_quantization_variant(self, runner: CliRunner) -> None:
+        with SoftTemporaryDirectory() as tmp_dir:
+            cache_dir = Path(tmp_dir)
+            snapshot_path = _build_gguf_cache(cache_dir)
+
+            result = runner.invoke(
+                app,
+                [
+                    "cache",
+                    "rm",
+                    "hf://models/unsloth/gemma-3-27b-it-GGUF/UD-IQ2_M",
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--yes",
+                ],
+            )
+
+            assert result.exit_code == 0
+            assert "2 file(s)" in result.output
+
+            # The whole variant folder is gone, along with the blobs it was pointing to.
+            assert not (snapshot_path / "UD-IQ2_M").exists()
+            assert len(list((cache_dir / "models--unsloth--gemma-3-27b-it-GGUF" / "blobs").iterdir())) == 2
+
+            # Other variants and shared files are untouched.
+            assert (snapshot_path / "UD-IQ4_NL" / "model.gguf").is_file()
+            assert (snapshot_path / "config.json").is_file()
+
+    def test_rm_file_target_glob_dry_run(self, runner: CliRunner) -> None:
+        with SoftTemporaryDirectory() as tmp_dir:
+            cache_dir = Path(tmp_dir)
+            snapshot_path = _build_gguf_cache(cache_dir)
+
+            result = runner.invoke(
+                app,
+                [
+                    "cache",
+                    "rm",
+                    "hf://models/unsloth/gemma-3-27b-it-GGUF/*-00002-of-00002.gguf",
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--dry-run",
+                ],
+            )
+
+            assert result.exit_code == 0
+            assert "1 file(s)" in result.output
+            assert (snapshot_path / "UD-IQ2_M" / "model-00002-of-00002.gguf").is_file()
+
+    def test_rm_file_target_not_found(self, runner: CliRunner) -> None:
+        with SoftTemporaryDirectory() as tmp_dir:
+            cache_dir = Path(tmp_dir)
+            _build_gguf_cache(cache_dir)
+
+            result = runner.invoke(
+                app,
+                [
+                    "cache",
+                    "rm",
+                    "hf://models/unsloth/gemma-3-27b-it-GGUF/UD-IQ8_0",
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--yes",
+                ],
+            )
+
+            assert result.exit_code == 0
+            assert "Could not find in cache" in result.output
+            assert "Nothing to delete" in result.output
+
+    def test_rm_rejects_mixing_file_and_repo_targets(self, runner: CliRunner) -> None:
+        with SoftTemporaryDirectory() as tmp_dir:
+            cache_dir = Path(tmp_dir)
+            _build_gguf_cache(cache_dir)
+
+            result = runner.invoke(
+                app,
+                [
+                    "cache",
+                    "rm",
+                    "hf://models/unsloth/gemma-3-27b-it-GGUF/UD-IQ2_M",
+                    "hf://models/unsloth/gemma-3-27b-it-GGUF",
+                    "--cache-dir",
+                    str(cache_dir),
+                    "--yes",
+                ],
+            )
+
+            assert result.exit_code == 1
+            assert isinstance(result.exception, CLIError)
+            assert "Cannot mix file targets" in str(result.exception)
 
     def test_rm_dry_run_skips_execute(self, runner: CliRunner) -> None:
         revision = _make_revision("d" * 40)

@@ -581,7 +581,111 @@ class TestDeleteRevisionsDryRun:
         assert records[0].message == "Revision(s) not found - cannot delete them: abcdef123456789"
 
 
+class TestDeleteFilesDryRun:
+    """Set up a fake repo with 2 revisions sharing some of their files."""
+
+    cache_info: Mock  # Mocked HFCacheInfo
+
+    @pytest.fixture(autouse=True)
+    def setup(self) -> None:
+        repo_A_path = Path("repo_A")
+        blobs_path = repo_A_path / "blobs"
+        snapshots_path = repo_A_path / "snapshots"
+
+        self.main_only_file = Mock()
+        self.main_only_file.file_path = snapshots_path / "rev_main" / "quant_A" / "model.gguf"
+        self.main_only_file.blob_path = blobs_path / "main_only_hash"
+        self.main_only_file.size_on_disk = 1
+
+        self.shared_file_in_main = Mock()
+        self.shared_file_in_main.file_path = snapshots_path / "rev_main" / "config.json"
+        self.shared_file_in_main.blob_path = blobs_path / "shared_hash"
+        self.shared_file_in_main.size_on_disk = 10
+
+        self.shared_file_in_pr_1 = Mock()
+        self.shared_file_in_pr_1.file_path = snapshots_path / "rev_pr_1" / "config.json"
+        self.shared_file_in_pr_1.blob_path = blobs_path / "shared_hash"
+        self.shared_file_in_pr_1.size_on_disk = 10
+
+        repo_A_rev_main = Mock()
+        repo_A_rev_main.snapshot_path = snapshots_path / "rev_main"
+        repo_A_rev_main.files = {self.main_only_file, self.shared_file_in_main}
+
+        repo_A_rev_pr_1 = Mock()
+        repo_A_rev_pr_1.snapshot_path = snapshots_path / "rev_pr_1"
+        repo_A_rev_pr_1.files = {self.shared_file_in_pr_1}
+
+        repo_A = Mock()
+        repo_A.revisions = {repo_A_rev_main, repo_A_rev_pr_1}
+
+        cache_info = Mock()
+        cache_info.repos = [repo_A]
+        self.cache_info = cache_info
+
+    def test_delete_file_deletes_its_blob(self) -> None:
+        strategy = HFCacheInfo.delete_files(self.cache_info, self.main_only_file)
+        assert strategy == DeleteCacheStrategy(
+            expected_freed_size=1,
+            blobs={Path("repo_A/blobs/main_only_hash")},
+            refs=set(),
+            repos=set(),
+            snapshots=set(),
+            files={Path("repo_A/snapshots/rev_main/quant_A/model.gguf")},
+        )
+
+    def test_delete_file_keeps_blob_referenced_by_another_revision(self) -> None:
+        strategy = HFCacheInfo.delete_files(self.cache_info, self.shared_file_in_main)
+        assert strategy == DeleteCacheStrategy(
+            expected_freed_size=0,  # blob is still linked from `rev_pr_1`
+            blobs=set(),
+            refs=set(),
+            repos=set(),
+            snapshots=set(),
+            files={Path("repo_A/snapshots/rev_main/config.json")},
+        )
+
+    def test_delete_all_files_pointing_to_a_blob(self) -> None:
+        strategy = HFCacheInfo.delete_files(self.cache_info, self.shared_file_in_main, self.shared_file_in_pr_1)
+        assert strategy == DeleteCacheStrategy(
+            expected_freed_size=10,  # blob counted only once
+            blobs={Path("repo_A/blobs/shared_hash")},
+            refs=set(),
+            repos=set(),
+            snapshots=set(),
+            files={
+                Path("repo_A/snapshots/rev_main/config.json"),
+                Path("repo_A/snapshots/rev_pr_1/config.json"),
+            },
+        )
+
+
 class TestDeleteStrategyExecute:
+    def test_execute_on_files(self, tmp_path) -> None:
+        repo_path = tmp_path / "repo_A"
+        blob_path = repo_path / "blobs" / "blob_1"
+        blob_path.parent.mkdir(parents=True)
+        blob_path.touch()
+
+        snapshot_path = repo_path / "snapshots" / "rev_main"
+        file_path = snapshot_path / "quant_A" / "model.gguf"
+        file_path.parent.mkdir(parents=True)
+        file_path.symlink_to(blob_path)
+
+        DeleteCacheStrategy(
+            expected_freed_size=0,
+            blobs={blob_path},
+            refs=set(),
+            repos=set(),
+            snapshots=set(),
+            files={file_path},
+        ).execute()
+
+        assert not blob_path.exists()
+        assert not file_path.is_symlink()
+        # Directory left empty by the deletion is removed, but the snapshot itself is kept.
+        assert not file_path.parent.exists()
+        assert snapshot_path.is_dir()
+
     def test_execute(self, tmp_path) -> None:
         # Repo folders
         repo_A_path = tmp_path / "repo_A"
