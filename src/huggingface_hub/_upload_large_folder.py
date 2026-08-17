@@ -29,6 +29,7 @@ from urllib.parse import quote
 from ._commit_api import CommitOperationAdd, UploadInfo, _fetch_upload_modes
 from ._local_folder import LocalUploadFileMetadata, LocalUploadFilePaths, get_local_upload_paths, read_upload_metadata
 from .constants import DEFAULT_REVISION, REPO_TYPES
+from .errors import HfHubHTTPError
 from .utils import DEFAULT_IGNORE_PATTERNS, _format_size, filter_repo_objects, tqdm
 from .utils._runtime import is_xet_available
 from .utils.sha import sha_fileobj
@@ -45,6 +46,10 @@ COMMIT_SIZE_SCALE: list[int] = [20, 50, 75, 100, 125, 200, 250, 400, 600, 1000]
 
 UPLOAD_BATCH_SIZE_XET = 256  # Max 256 files per upload batch for XET-enabled repos
 UPLOAD_BATCH_SIZE_LFS = 1  # Otherwise, batches of 1 for regular LFS upload
+
+# Client errors worth retrying. Any other one (e.g. 403 when the storage limit is reached) fails the same way
+# on every attempt, so retrying it would loop forever.
+RETRYABLE_CLIENT_ERROR_STATUS_CODES = (408, 429)
 
 # Repository limits (from https://huggingface.co/docs/hub/repositories-recommendations)
 MAX_FILES_PER_REPO = 100_000  # Recommended maximum number of files per repository
@@ -275,11 +280,16 @@ def upload_large_folder_internal(
         if status.is_done():
             logger.info("Is done: exiting main loop")
             break
+        if status.fatal_error is not None:
+            logger.info("A fatal error occurred: exiting main loop")
+            break
 
     for thread in threads:
         thread.join()
 
     logger.info(status.current_report())
+    if status.fatal_error is not None:
+        raise status.fatal_error
     logger.info("Upload is complete!")
 
 
@@ -317,6 +327,7 @@ class LargeUploadStatus:
         self.nb_workers_commit: int = 0
         self.nb_workers_waiting: int = 0
         self.last_commit_attempt: float | None = None
+        self.fatal_error: Exception | None = None  # set when a failure cannot be recovered from
 
         self._started_at = datetime.now()
         self._chunk_idx: int = 1
@@ -507,19 +518,23 @@ def _worker_job(
 
             case WorkerJob.COMMIT:
                 start_ts = time.time()
-                success = True
                 try:
                     _commit(items, api=api, repo_id=repo_id, repo_type=repo_type, revision=revision)
+                    status.update_chunk(True, len(items), time.time() - start_ts)
                 except KeyboardInterrupt:
                     raise
                 except Exception as e:
                     logger.error(f"Failed to commit: {e}")
                     traceback.format_exc()
-                    for item in items:
-                        status.queue_commit.put(item)
-                    success = False
-                duration = time.time() - start_ts
-                status.update_chunk(success, len(items), duration)
+                    if _is_retryable(e):
+                        for item in items:
+                            status.queue_commit.put(item)
+                        status.update_chunk(False, len(items), time.time() - start_ts)
+                    else:
+                        # A permanent error (e.g. 403 when the storage limit is reached) fails the same way on
+                        # every attempt: abort the upload instead of re-queuing the same items forever.
+                        with status.lock:
+                            status.fatal_error = e
                 with status.lock:
                     status.last_commit_attempt = time.time()
                     status.nb_workers_commit -= 1
@@ -532,6 +547,11 @@ def _worker_job(
 
 def _determine_next_job(status: LargeUploadStatus) -> tuple[WorkerJob, list[JOB_ITEM_T]] | None:
     with status.lock:
+        # 0. Exit if a fatal error occurred: nothing can be uploaded anymore
+        if status.fatal_error is not None:
+            logger.info("A fatal error occurred! Exiting worker.")
+            return None
+
         # 1. Commit if more than 5 minutes since last commit attempt (and at least 1 file)
         if (
             status.nb_workers_commit == 0
@@ -733,6 +753,18 @@ def _build_hacky_operation(item: JOB_ITEM_T) -> HackyCommitOperationAdd:
 ####################
 # Misc helpers
 ####################
+
+
+def _is_retryable(exception: Exception) -> bool:
+    """Whether re-attempting a failed job has a chance to succeed.
+
+    Client errors are permanent, except a few transient ones. Anything else (server error, connection issue, ...)
+    is worth retrying.
+    """
+    if not isinstance(exception, HfHubHTTPError):
+        return True
+    status_code = exception.response.status_code
+    return status_code >= 500 or status_code in RETRYABLE_CLIENT_ERROR_STATUS_CODES
 
 
 def _get_one(queue: "queue.Queue[JOB_ITEM_T]") -> list[JOB_ITEM_T]:

@@ -6431,6 +6431,8 @@ class HfApi:
         Special rules:
             - Only one worker can commit at a time.
             - If no tasks are available, the worker waits for 10 seconds before checking again.
+            - A commit that fails with a permanent error (e.g. 403 when the storage limit is reached) is not
+              retried: the upload stops and the error is raised.
         """
         warnings.warn(
             "\n"

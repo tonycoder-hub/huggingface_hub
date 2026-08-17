@@ -1,10 +1,10 @@
 # tests/test_upload_large_folder.py
 from hashlib import sha256
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from huggingface_hub._local_folder import LocalUploadFileMetadata, LocalUploadFilePaths
+from huggingface_hub._local_folder import LocalUploadFileMetadata, LocalUploadFilePaths, get_local_upload_paths
 from huggingface_hub._upload_large_folder import (
     COMMIT_SIZE_SCALE,
     MAX_FILES_PER_FOLDER,
@@ -12,7 +12,10 @@ from huggingface_hub._upload_large_folder import (
     LargeUploadStatus,
     _build_hacky_operation,
     _validate_upload_limits,
+    _worker_job,
+    upload_large_folder_internal,
 )
+from huggingface_hub.errors import HfHubHTTPError
 
 
 @pytest.fixture
@@ -67,6 +70,74 @@ def test_build_hacky_operation_preserves_lfs_preupload_state(tmp_path):
 
     assert operation._is_uploaded
     assert operation.path_or_fileobj == b""
+
+
+class TestCommitErrors:
+    """Test how a failing commit is retried. See https://github.com/huggingface/huggingface_hub/issues/3325."""
+
+    FORBIDDEN_ERROR = HfHubHTTPError("403 Forbidden: storage limit reached", response=Mock(status_code=403))
+    SERVER_ERROR = HfHubHTTPError("500 Internal Server Error", response=Mock(status_code=500))
+
+    @pytest.fixture
+    def item(self, tmp_path):
+        """A single file, hashed and ready to be committed."""
+        content = b"content"
+        file_path = tmp_path / "file.bin"
+        file_path.write_bytes(content)
+        paths = LocalUploadFilePaths(
+            path_in_repo="file.bin",
+            file_path=file_path,
+            lock_path=tmp_path / "file.bin.lock",
+            metadata_path=tmp_path / "file.bin.metadata",
+        )
+        metadata = LocalUploadFileMetadata(
+            size=len(content), sha256=sha256(content).hexdigest(), upload_mode="regular"
+        )
+        return paths, metadata
+
+    def _run_worker(self, status, create_commit):
+        api = MagicMock()
+        api.create_commit.side_effect = create_commit
+        _worker_job(status=status, api=api, repo_id="user/repo", repo_type="model", revision="main")
+
+    def test_forbidden_commit_is_not_retried(self, item):
+        status = LargeUploadStatus(items=[item])
+        # Would succeed on the 4th attempt, to keep the worker loop bounded if the commit is retried
+        create_commit = Mock(side_effect=[self.FORBIDDEN_ERROR] * 3 + [None])
+
+        self._run_worker(status, create_commit)
+
+        assert create_commit.call_count == 1
+        assert status.queue_commit.qsize() == 0  # not queued again
+        assert status.fatal_error is self.FORBIDDEN_ERROR
+
+    def test_server_error_commit_is_retried(self, item):
+        status = LargeUploadStatus(items=[item])
+        create_commit = Mock(side_effect=[self.SERVER_ERROR, None])
+
+        self._run_worker(status, create_commit)
+
+        assert create_commit.call_count == 2
+        assert item[1].is_committed
+        assert status.fatal_error is None
+
+    def test_upload_raises_on_forbidden_commit(self, tmp_path):
+        content = b"content"
+        (tmp_path / "file.bin").write_bytes(content)
+        # Save metadata so that the file goes straight to the commit queue
+        paths = get_local_upload_paths(tmp_path, "file.bin")
+        LocalUploadFileMetadata(
+            size=len(content), sha256=sha256(content).hexdigest(), upload_mode="regular", should_ignore=False
+        ).save(paths)
+
+        api = MagicMock()
+        api.create_commit.side_effect = [self.FORBIDDEN_ERROR] * 3 + [None]
+
+        with pytest.raises(HfHubHTTPError):
+            upload_large_folder_internal(
+                api, repo_id="user/repo", folder_path=tmp_path, repo_type="model", num_workers=1, print_report=False
+            )
+        assert api.create_commit.call_count == 1
 
 
 class TestValidateUploadLimits:
