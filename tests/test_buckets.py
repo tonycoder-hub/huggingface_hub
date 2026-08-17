@@ -17,7 +17,7 @@ import warnings
 import pytest
 
 from huggingface_hub import HfApi
-from huggingface_hub._buckets import BucketFile, BucketInfo
+from huggingface_hub._buckets import BucketFile, BucketInfo, _is_bucket_path, _parse_bucket_uri
 from huggingface_hub._jobs_api import _derive_job_volume_name
 from huggingface_hub.errors import BucketNotFoundError, EntryNotFoundError, HfHubHTTPError
 
@@ -542,6 +542,40 @@ def test_bucket_add_file_content_type(source, destination, expected_content_type
 
     entry = _BucketAddFile(source=source, destination=destination)
     assert entry.content_type == expected_content_type
+
+
+@pytest.mark.parametrize(
+    "path, expected_id, expected_path_in_bucket",
+    [
+        ("hf://buckets/user/my-bucket", "user/my-bucket", ""),
+        ("hf://buckets/user/my-bucket/sub/dir", "user/my-bucket", "sub/dir"),
+        ("https://huggingface.co/buckets/user/my-bucket", "user/my-bucket", ""),
+        ("https://huggingface.co/buckets/user/my-bucket/tree/sub/dir", "user/my-bucket", "sub/dir"),
+        ("huggingface.co/buckets/user/my-bucket", "user/my-bucket", ""),
+    ],
+)
+def test_is_bucket_path_on_bucket_uris_and_urls(path: str, expected_id: str, expected_path_in_bucket: str):
+    """Anything `_parse_bucket_uri` resolves to a bucket must be detected by `_is_bucket_path`."""
+    assert _is_bucket_path(path)
+
+    parsed = _parse_bucket_uri(path)
+    assert parsed.is_bucket
+    assert parsed.id == expected_id
+    assert parsed.path_in_repo == expected_path_in_bucket
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "hf://datasets/user/my-dataset",
+        "https://huggingface.co/datasets/user/my-dataset",
+        "user/my-bucket",  # plain bucket path, only valid as an explicit bucket argument
+        "./data",
+        "/tmp/data",
+    ],
+)
+def test_is_bucket_path_on_non_bucket_paths(path: str):
+    assert not _is_bucket_path(path)
 
 
 def test_download_file_should_truncate_existing_one(api: HfApi, bucket_write: str, tmp_path):

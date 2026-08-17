@@ -40,7 +40,7 @@ from .utils import (
     parse_datetime,
     parse_hf_uri,
 )
-from .utils._hf_uris import _looks_like_hf_url
+from .utils._hf_uris import _looks_like_hf_uri
 
 
 if TYPE_CHECKING:
@@ -253,7 +253,7 @@ def _parse_bucket_uri(path: str) -> HfUri:
     - Hugging Face web URLs such as `https://huggingface.co/buckets/namespace/name(/tree/path)`,
     - plain `namespace/name(/path/in/repo)` paths.
     """
-    if path.startswith(constants.HF_PROTOCOL) or _looks_like_hf_url(path):
+    if _looks_like_hf_uri(path):
         # Don't use 'if is_hf_uri(...)' here as we prefer 'parse_hf_uri(...)' to raise the exact error message.
         parsed = parse_hf_uri(path)
         if not parsed.is_bucket:
@@ -268,12 +268,12 @@ def _parse_bucket_uri(path: str) -> HfUri:
 
 
 def _is_bucket_path(path: str) -> bool:
-    """Check if a path is a bucket path.
+    """Check if a path is a bucket path, i.e. anything `_parse_bucket_uri` resolves to a bucket.
 
-    Do not raise if the path is not a hf:// URI.
-    Raise if the path is a hf:// URI but with an incorrect format.
+    Do not raise if the path is neither a hf:// URI nor a Hugging Face URL (e.g. a local path).
+    Raise if it is one but with an incorrect format.
     """
-    if not path.startswith(constants.HF_PROTOCOL):
+    if not _looks_like_hf_uri(path):
         return False
     return parse_hf_uri(path).is_bucket
 

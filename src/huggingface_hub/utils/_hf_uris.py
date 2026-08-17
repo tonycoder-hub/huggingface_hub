@@ -339,6 +339,16 @@ def _recognized_hosts(endpoint: str | None) -> frozenset[str]:
     return constants.HF_URL_HOSTS | {host} if host else constants.HF_URL_HOSTS
 
 
+def _looks_like_hf_uri(uri: str, endpoint: str | None = None) -> bool:
+    """Return True if 'uri' is meant to be a HF location: a 'hf://' URI or a Hugging Face web URL.
+
+    Purely syntactic: the rest of the string is not validated. Callers use it to tell a HF location
+    from something else (e.g. a local path) before handing the string over to [`parse_hf_uri`], which
+    then raises a precise error if it is malformed.
+    """
+    return uri.startswith(constants.HF_PROTOCOL) or _looks_like_hf_url(uri, endpoint=endpoint)
+
+
 def _looks_like_hf_url(uri: str, endpoint: str | None = None) -> bool:
     """Return True if 'uri' looks like a (possibly scheme-less) Hugging Face web URL."""
     lowered = uri.lower()
