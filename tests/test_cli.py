@@ -3598,6 +3598,60 @@ class TestJobsCommand:
         assert kwargs["status"] == ["completed", "scheduling"]
         assert kwargs["labels"] == {"model": "Qwen3-06B"}
 
+    def _make_sortable_jobs(self):
+        """Create mock JobInfo objects whose creation dates and runtimes are all different."""
+        from huggingface_hub._jobs_api import JobInfo
+
+        specs = [
+            ("job-short", "2026-01-15T10:30:00.000Z", 10, "RUNNING"),
+            ("job-long", "2026-01-13T10:30:00.000Z", 300, "COMPLETED"),
+            ("job-mid", "2026-01-14T10:30:00.000Z", 100, "ERROR"),
+        ]
+        return [
+            JobInfo(
+                id=job_id,
+                createdAt=created_at,
+                durations={"runningSecs": running_secs, "totalSecs": running_secs},
+                dockerImage="python:3.12",
+                command=["echo", "hello"],
+                arguments=[],
+                environment={},
+                secrets={},
+                flavor="cpu-basic",
+                labels={},
+                status={"stage": stage},
+                owner={"id": "user-id", "name": "testuser", "type": "user"},
+            )
+            for job_id, created_at, running_secs, stage in specs
+        ]
+
+    def test_ls_sort_runtime_applies_before_limit(self, runner: CliRunner) -> None:
+        """`--sort runtime` sorts the longest-running Jobs first, before `--limit` truncates."""
+        with patch("huggingface_hub.cli.jobs.get_hf_api") as api_cls:
+            api = api_cls.return_value
+            api.list_jobs.return_value = self._make_sortable_jobs()
+            result = runner.invoke(app, ["jobs", "ls", "-a", "-q", "--sort", "runtime", "--limit", "2"])
+        assert result.exit_code == 0
+        assert result.stdout.strip().split("\n") == ["job-long", "job-mid"]
+
+    def test_ls_sort_created_ascending(self, runner: CliRunner) -> None:
+        """`--sort created:asc` flips the default (newest first) order."""
+        with patch("huggingface_hub.cli.jobs.get_hf_api") as api_cls:
+            api = api_cls.return_value
+            api.list_jobs.return_value = self._make_sortable_jobs()
+            result = runner.invoke(app, ["jobs", "ls", "-a", "-q", "--sort", "created:asc"])
+        assert result.exit_code == 0
+        assert result.stdout.strip().split("\n") == ["job-long", "job-mid", "job-short"]
+
+    def test_ls_without_sort_keeps_server_order(self, runner: CliRunner) -> None:
+        """Without `--sort`, Jobs are listed in the order returned by the server."""
+        with patch("huggingface_hub.cli.jobs.get_hf_api") as api_cls:
+            api = api_cls.return_value
+            api.list_jobs.return_value = self._make_sortable_jobs()
+            result = runner.invoke(app, ["jobs", "ls", "-a", "-q"])
+        assert result.exit_code == 0
+        assert result.stdout.strip().split("\n") == ["job-short", "job-long", "job-mid"]
+
     def test_ls_format_json(self, runner: CliRunner) -> None:
         """Test that `hf jobs ls -a --format json` outputs valid JSON with all fields."""
         import json

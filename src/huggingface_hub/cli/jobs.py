@@ -19,6 +19,7 @@ import multiprocessing.pool
 import shutil
 import time
 from collections.abc import Callable, Iterable
+from enum import Enum
 from fnmatch import fnmatch
 from pathlib import Path
 from queue import Empty, Queue
@@ -564,6 +565,34 @@ def jobs_stats(
                 last_update_time = now
 
 
+# Sort keys for `hf jobs ls`, mapped to their default order (`created` and `runtime` show the
+# newest / longest-running Jobs first, which is what one usually looks for).
+_SORT_DEFAULT_ORDER = {"created": "desc", "id": "asc", "runtime": "desc", "status": "asc"}
+
+_sort_options_dict = {}
+for key in _SORT_DEFAULT_ORDER:
+    _sort_options_dict[key] = key
+    _sort_options_dict[f"{key}_asc"] = f"{key}:asc"
+    _sort_options_dict[f"{key}_desc"] = f"{key}:desc"
+
+SortOptions = Enum("SortOptions", _sort_options_dict, type=str, module=__name__)  # type: ignore
+
+
+def _job_sort_key(key: str) -> Callable[[JobInfo], Any]:
+    """Return the sort key function for a `hf jobs ls --sort` key."""
+    match key:
+        case "created":
+            return lambda job: job.created_at.timestamp() if job.created_at else 0.0
+        case "id":
+            return lambda job: job.id
+        case "runtime":
+            return lambda job: (job.durations.running_secs if job.durations else None) or 0
+        case "status":
+            return lambda job: job.status.stage
+        case _:
+            raise CLIError(f"Unsupported sort key: {key}")
+
+
 @jobs_cli.command(
     "list | ls | ps",
     examples=[
@@ -573,6 +602,7 @@ def jobs_stats(
         "hf jobs ls --name training-v2",
         "hf jobs ls --label env=prod --label team=ml",
         "hf jobs ls --all --label hf-sandbox=1",
+        "hf jobs ls -a --sort runtime --limit 10",
     ],
 )
 def jobs_ps(
@@ -605,6 +635,15 @@ def jobs_ps(
         Option(
             "--name",
             help="Only show Jobs with the given name (shortcut for `--label name=NAME`).",
+        ),
+    ] = None,
+    sort: Annotated[
+        SortOptions | None,
+        Option(
+            "--sort",
+            help="Sort Jobs by key before applying `--limit`. Supported keys: 'created', 'id', 'runtime', 'status'. "
+            "Append ':asc' or ':desc' to set the order explicitly (e.g. 'created:asc'). "
+            "Defaults: 'created' and 'runtime' sort descending (newest/longest first), 'id' and 'status' ascending.",
         ),
     ] = None,
     limit: Annotated[
@@ -670,15 +709,20 @@ def jobs_ps(
 
     jobs_iter = api.list_jobs(namespace=namespace, status=server_statuses, labels=labels or None)
 
-    # Apply the display limit. Fetch one extra Job to detect (and warn about) truncation.
-    truncated = False
-    if limit > 0:
-        jobs = list(itertools.islice(jobs_iter, limit + 1))
-        if len(jobs) > limit:
-            truncated = True
-            jobs = jobs[:limit]
+    # Sorting is client-side (the Jobs API has no sort parameter), so `--sort` has to fetch every
+    # matching Job: sorting only the first `--limit` ones would rank an arbitrary subset.
+    if sort is None:
+        # Fetch one extra Job to detect (and warn about) truncation.
+        jobs = list(itertools.islice(jobs_iter, limit + 1)) if limit > 0 else list(jobs_iter)
     else:
-        jobs = list(jobs_iter)
+        sort_key, _, order = sort.value.partition(":")
+        jobs = sorted(
+            jobs_iter, key=_job_sort_key(sort_key), reverse=(order or _SORT_DEFAULT_ORDER[sort_key]) == "desc"
+        )
+
+    truncated = limit > 0 and len(jobs) > limit
+    if truncated:
+        jobs = jobs[:limit]
 
     # Build display items. Augment the raw api dict with curated, table-friendly columns.
     job_items: list[dict[str, Any]] = []

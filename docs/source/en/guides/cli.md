@@ -2075,6 +2075,19 @@ By default `hf jobs ps` displays at most 100 Jobs to avoid bloating the terminal
 >>> hf jobs ps -a --limit 0
 ```
 
+Use `--sort` to reorder the table by `created`, `id`, `runtime` or `status`. Append `:asc` or `:desc` to pick the order explicitly (`created` and `runtime` default to descending, `id` and `status` to ascending). Sorting happens before `--limit`, so `--sort runtime --limit 10` really shows the 10 longest-running Jobs:
+
+```bash
+# Show the 10 longest-running Jobs
+>>> hf jobs ps -a --sort runtime --limit 10
+
+# Show Jobs from the oldest to the most recent
+>>> hf jobs ps -a --sort created:asc
+```
+
+> [!WARNING]
+> Sorting is done client-side, so `--sort` fetches every Job matching the other filters before ordering them. On namespaces with a lot of Jobs, narrow the list down with `--status`/`--label` first.
+
 > [!WARNING]
 > `-f`/`--filter` is deprecated in favor of `--status` and `--label`. Matching is exact: glob patterns (`data-*`) and negation (`key!=value`) are not supported, and filtering by `id`, `image` or `command` is not available.
 

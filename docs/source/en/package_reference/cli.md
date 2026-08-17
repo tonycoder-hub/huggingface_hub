@@ -2334,6 +2334,7 @@ $ hf jobs list | ls | ps [OPTIONS]
 * `--status [COMPLETED|CANCELED|ERROR|DELETED|SCHEDULING|RUNNING]`: Only show Jobs with the given status. Comma-separated or repeated, e.g. `--status running,scheduling`.
 * `-l, --label TEXT`: Only show Jobs with the given `key=value` label. Repeat to require several labels, e.g. `--label env=prod --label team=ml`.
 * `--name TEXT`: Only show Jobs with the given name (shortcut for `--label name=NAME`).
+* `--sort [created|created:asc|created:desc|id|id:asc|id:desc|runtime|runtime:asc|runtime:desc|status|status:asc|status:desc]`: Sort Jobs by key before applying `--limit`. Supported keys: 'created', 'id', 'runtime', 'status'. Append ':asc' or ':desc' to set the order explicitly (e.g. 'created:asc'). Defaults: 'created' and 'runtime' sort descending (newest/longest first), 'id' and 'status' ascending.
 * `--limit INTEGER`: Maximum number of Jobs to display. Set to 0 to show all (no limit).  [default: 100]
 * `--namespace TEXT`: The namespace where the job will be running. Defaults to the current user's namespace.
 * `--token TEXT`: A User Access Token generated from https://huggingface.co/settings/tokens.
@@ -2347,6 +2348,7 @@ Examples
   $ hf jobs ls --name training-v2
   $ hf jobs ls --label env=prod --label team=ml
   $ hf jobs ls --all --label hf-sandbox=1
+  $ hf jobs ls -a --sort runtime --limit 10
 
 Learn more
   Use `hf <command> --help` for more information about a command.
